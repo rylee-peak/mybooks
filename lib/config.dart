@@ -4,8 +4,8 @@ class AppConfig {
   static const devNoAuth = false;
   static const apiBaseUrl = 'https://mybooks-server.rpeak.org';
   static const webBaseUrl = 'https://mybooks.rpeak.org';
-  static const privacyUrl = 'https://mybooks.rpeak.org/privacy.html';
-  static const termsUrl = 'https://mybooks.rpeak.org/terms.html';
+  static const privacyUrl = 'https://mybooks.rpeak.org/privacy';
+  static const termsUrl = 'https://mybooks.rpeak.org/terms';
 
   // Authentik OIDC (Public PKCE client)
   static const authIssuer = 'https://auth.rpeak.org/application/o/mybooks/';

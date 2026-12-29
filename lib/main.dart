@@ -750,7 +750,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
     final books = _items.where((i) => i.mediaType == 'book').toList();
     final records = _items.where((i) => i.mediaType == 'record').toList();
     final pendingCount = _items.where((i) => i.dirty).length;
-    final needsAuth = kIsWeb && _accessToken == null && !AppConfig.devNoAuth;
+    final needsAuth = _accessToken == null && !AppConfig.devNoAuth;
 
     final isWide = MediaQuery.sizeOf(context).width >= 760;
     final isMac = !kIsWeb && Platform.isMacOS;
@@ -780,7 +780,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
                       FilledButton.icon(
                         onPressed: _signIn,
                         icon: const Icon(Icons.login_rounded),
-                        label: const Text('Sign in with Authentik'),
+                        label: const Text('Login with SSO'),
                       ),
                     ],
                   ),
@@ -889,7 +889,11 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
             onSelected: (v) async {
               if (v == 'auth') await _signIn();
               if (v == 'signout') {
-                _accessToken = null;
+                await _storage.delete(key: 'access_token');
+                setState(() {
+                  _accessToken = null;
+                  _items = [];
+                });
                 if (kIsWeb) {
                   web_auth.clearWebToken();
                 } else {
@@ -906,7 +910,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
             itemBuilder: (_) => [
               PopupMenuItem(
                 value: 'auth',
-                child: Text(_accessToken == null ? 'Sign in (Authentik)' : 'Signed in (Re-auth)'),
+                child: Text(_accessToken == null ? 'Login with SSO' : 'Re-authenticate (SSO)'),
               ),
               if (_accessToken != null) const PopupMenuItem(value: 'signout', child: Text('Sign out')),
               const PopupMenuItem(value: 'privacy', child: Text('Privacy Policy')),
@@ -948,7 +952,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
               icon: const Icon(Icons.qr_code_scanner_rounded),
               label: const Text('Scan / Add'),
             ),
-      bottomNavigationBar: isWide
+      bottomNavigationBar: (needsAuth || isWide)
           ? null
           : NavigationBar(
               selectedIndex: _navIndex.clamp(0, 1),
@@ -1041,11 +1045,19 @@ class _CoverArtwork extends StatelessWidget {
 
     Widget child = fallback;
     if (url != null && url!.isNotEmpty) {
+      final decodeWidth = width != null && width!.isFinite && width! > 0
+          ? (width! * 2).round().clamp(120, 900)
+          : 420;
       child = Image.network(
         url!,
         width: width,
         height: height,
         fit: BoxFit.cover,
+        cacheWidth: decodeWidth,
+        frameBuilder: (context, img, frame, wasSync) {
+          if (wasSync || frame != null) return img;
+          return fallback;
+        },
         errorBuilder: (_, __, ___) => fallback,
       );
     }
@@ -1079,6 +1091,63 @@ class _MetaRow extends StatelessWidget {
           Expanded(child: Text(value)),
         ],
       ),
+    );
+  }
+}
+
+
+class _OnboardingPerk extends StatelessWidget {
+  final IconData icon;
+  final String text;
+
+  const _OnboardingPerk({required this.icon, required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        Icon(icon, size: 18, color: cs.primary),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            text,
+            style: TextStyle(fontSize: 13, color: cs.onSurface),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+
+class _LegalLinksRow extends StatelessWidget {
+  final VoidCallback onOpenPrivacy;
+  final VoidCallback onOpenTerms;
+
+  const _LegalLinksRow({
+    required this.onOpenPrivacy,
+    required this.onOpenTerms,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final style = Theme.of(context).textTheme.bodySmall?.copyWith(
+          decoration: TextDecoration.underline,
+        );
+    return Wrap(
+      alignment: WrapAlignment.center,
+      spacing: 16,
+      children: [
+        TextButton(
+          onPressed: onOpenPrivacy,
+          child: Text('Privacy Policy', style: style),
+        ),
+        TextButton(
+          onPressed: onOpenTerms,
+          child: Text('Terms of Service', style: style),
+        ),
+      ],
     );
   }
 }

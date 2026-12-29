@@ -1,6 +1,6 @@
 import 'dart:math';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'config.dart';
 import 'models.dart';
 import 'sync_service.dart';
@@ -16,6 +16,7 @@ class AddItemScreen extends StatefulWidget {
     bool autoAdded,
   }) onSaveItem;
   final Future<({Uint8List bytes, String filename})?> Function()? onPickCover;
+  final Future<String?> Function()? onScanCamera;
   final void Function(String message, {bool isError}) onNotify;
 
   const AddItemScreen({
@@ -25,6 +26,7 @@ class AddItemScreen extends StatefulWidget {
     required this.isAuthenticated,
     required this.onSaveItem,
     this.onPickCover,
+    this.onScanCamera,
     required this.onNotify,
   });
 
@@ -48,6 +50,15 @@ class _AddItemScreenState extends State<AddItemScreen> {
   final _notesCtrl = TextEditingController();
 
   String? _activeCode;
+  bool _duplicateConfirmedForCurrentCode = false;
+  int _lookupGeneration = 0;
+  String? _statusMessage;
+  bool? _coverFound;
+  String? _previewCoverUrl;
+  Uint8List? _customCoverBytes;
+  String? _customCoverFilename;
+  int _sessionAddedCount = 0;
+
   CollectionItem? _findDuplicate(String code) {
     if (code.isEmpty) return null;
     for (final item in widget.existingItems) {
@@ -59,15 +70,6 @@ class _AddItemScreenState extends State<AddItemScreen> {
     }
     return null;
   }
-
-  bool _duplicateConfirmedForCurrentCode = false;
-  int _lookupGeneration = 0;
-  String? _statusMessage;
-  bool? _coverFound;
-  String? _previewCoverUrl;
-  Uint8List? _customCoverBytes;
-  String? _customCoverFilename;
-  int _sessionAddedCount = 0;
 
   @override
   void initState() {
@@ -124,25 +126,32 @@ class _AddItemScreenState extends State<AddItemScreen> {
     final code = _normalizeCode(rawCode);
     if (code.isEmpty) return;
 
-    // Immediately wipe old metadata so a new scan never bleeds into the next book.
     setState(() {
       _clearMetadataOnly(clearCode: false);
       _barcodeCtrl.text = code;
       _activeCode = code;
       _isLookingUp = true;
-      _statusMessage = 'Scanning $code — clearing previous book & fetching metadata…';
+      _statusMessage = 'Scanning $code — clearing previous item & looking up metadata…';
     });
 
     final existing = _findDuplicate(code);
     if (existing != null && !_duplicateConfirmedForCurrentCode) {
+      HapticFeedback.lightImpact();
       setState(() {
         _isLookingUp = false;
-        _statusMessage = 'Already in your library: "${existing.title}" ($code). Tap Save again to add a duplicate.';
+        _statusMessage = 'Already in your library: "${existing.title}" ($code). Tap Save again to duplicate.';
       });
       _focusScanner();
       return;
     }
     await _lookupCode(code);
+  }
+
+  Future<void> _scanWithCamera() async {
+    if (widget.onScanCamera == null) return;
+    final raw = await widget.onScanCamera!.call();
+    if (!mounted || raw == null || raw.trim().isEmpty) return;
+    await onBarcodeScanned(raw);
   }
 
   Future<void> _lookupCode(String code) async {
@@ -179,11 +188,11 @@ class _AddItemScreenState extends State<AddItemScreen> {
         _isLookingUp = false;
         _promptForCover = !coverOk;
         if (title.isEmpty) {
-          _statusMessage = 'No metadata found for $code — enter details or add a cover.';
+          _statusMessage = 'No metadata found for $code — enter details or attach a cover.';
         } else if (coverOk) {
-          _statusMessage = 'Metadata & cover found for $code.';
+          _statusMessage = 'Metadata & cover matched for $code.';
         } else {
-          _statusMessage = 'Metadata found for $code, but no cover was found.';
+          _statusMessage = 'Metadata found for $code — attach a cover to complete.';
         }
       });
 
@@ -243,17 +252,18 @@ class _AddItemScreenState extends State<AddItemScreen> {
       return;
     }
 
-    setState(() => _isSaving = true);
     final code = _normalizeCode(_barcodeCtrl.text);
     final existing = _findDuplicate(code);
     if (!autoAdded && existing != null && !_duplicateConfirmedForCurrentCode) {
       _duplicateConfirmedForCurrentCode = true;
       setState(() {
-        _statusMessage = 'Duplicate detected: "${existing.title}" is already in your library. Tap Save & Listen Next again to confirm.';
+        _statusMessage = 'Duplicate: "${existing.title}" is already on your shelf. Tap Save again to confirm.';
       });
       widget.onNotify('Already in library (${existing.title}). Tap Save again to duplicate.', isError: true);
       return;
     }
+
+    setState(() => _isSaving = true);
     final now = DateTime.now().toUtc().toIso8601String();
     final item = CollectionItem(
       id: _newUuidV4(),
@@ -277,6 +287,7 @@ class _AddItemScreenState extends State<AddItemScreen> {
         autoAdded: autoAdded,
       );
       if (!mounted) return;
+      HapticFeedback.selectionClick();
       _sessionAddedCount += 1;
       _resetForNext(keepMode: true, keepAutoAdd: true);
     } finally {
@@ -287,6 +298,196 @@ class _AddItemScreenState extends State<AddItemScreen> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final canUseCamera = widget.onScanCamera != null;
+
+    final controlsCard = Card(
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'book', label: Text('Book'), icon: Icon(Icons.menu_book_rounded)),
+                    ButtonSegment(value: 'record', label: Text('Record'), icon: Icon(Icons.album_rounded)),
+                  ],
+                  selected: {_mediaType},
+                  onSelectionChanged: (s) {
+                    HapticFeedback.selectionClick();
+                    setState(() => _mediaType = s.first);
+                    _focusScanner();
+                  },
+                ),
+                const Spacer(),
+                if (canUseCamera)
+                  FilledButton.tonalIcon(
+                    onPressed: _isLookingUp || _isSaving ? null : _scanWithCamera,
+                    icon: const Icon(Icons.camera_alt_rounded),
+                    label: const Text('Camera'),
+                  )
+                else
+                  IconButton(
+                    tooltip: 'Refocus ISBN listener',
+                    icon: const Icon(Icons.hearing_rounded),
+                    onPressed: _focusScanner,
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile.adaptive(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Auto-add when cover & metadata match'),
+              subtitle: const Text('Saves immediately and clears for the next scan'),
+              value: _autoAddWhenComplete,
+              onChanged: (v) => setState(() => _autoAddWhenComplete = v),
+            ),
+            const Divider(height: 20),
+            TextField(
+              controller: _barcodeCtrl,
+              focusNode: _barcodeFocus,
+              autofocus: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              autofillHints: const [],
+              keyboardType: TextInputType.text,
+              textInputAction: TextInputAction.search,
+              onSubmitted: onBarcodeScanned,
+              decoration: InputDecoration(
+                labelText: _mediaType == 'book' ? 'ISBN Listener' : 'UPC Listener',
+                hintText: 'Scan barcode or press Enter',
+                prefixIcon: const Icon(Icons.qr_code_scanner_rounded),
+                suffixIcon: _isLookingUp
+                    ? const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+                      )
+                    : IconButton(
+                        tooltip: 'Lookup code',
+                        icon: const Icon(Icons.search_rounded),
+                        onPressed: () => onBarcodeScanned(_barcodeCtrl.text),
+                      ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _titleCtrl,
+              decoration: const InputDecoration(labelText: 'Title'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _creatorCtrl,
+              decoration: InputDecoration(labelText: _mediaType == 'book' ? 'Author' : 'Artist'),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: TextField(
+                    controller: _publisherCtrl,
+                    decoration: InputDecoration(labelText: _mediaType == 'book' ? 'Publisher' : 'Label'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _yearCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(labelText: 'Year'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _notesCtrl,
+              decoration: const InputDecoration(labelText: 'Format / Notes'),
+            ),
+            const SizedBox(height: 18),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _isSaving ? null : () => _saveItem(autoAdded: false),
+                    icon: const Icon(Icons.check_circle_outline_rounded),
+                    label: Text(_isSaving ? 'Saving…' : 'Save & Listen Next'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton(
+                  onPressed: _isSaving ? null : () => _resetForNext(keepMode: true, keepAutoAdd: true),
+                  child: const Text('Clear'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final previewCard = Card(
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Cover & Status',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 14),
+            AspectRatio(
+              aspectRatio: _mediaType == 'record' ? 1.0 : 0.72,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: _customCoverBytes != null
+                    ? Image.memory(_customCoverBytes!, fit: BoxFit.cover)
+                    : _previewCoverUrl != null
+                        ? Image.network(_previewCoverUrl!, fit: BoxFit.cover)
+                        : Container(
+                            color: cs.surfaceContainerHigh,
+                            alignment: Alignment.center,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.add_photo_alternate_outlined, size: 40, color: cs.onSurfaceVariant),
+                                const SizedBox(height: 8),
+                                Text('No cover attached', style: TextStyle(color: cs.onSurfaceVariant)),
+                              ],
+                            ),
+                          ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            if (_promptForCover || _customCoverBytes == null)
+              FilledButton.tonalIcon(
+                onPressed: _pickCoverAndMaybeAutoAdd,
+                icon: const Icon(Icons.upload_rounded),
+                label: Text(_customCoverBytes != null ? 'Replace Cover' : 'Add Cover'),
+              ),
+            if (_statusMessage != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: _coverFound == true ? cs.secondaryContainer : cs.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  _statusMessage!,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: _coverFound == true ? cs.onSecondaryContainer : cs.onSurface,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
 
     return Scaffold(
       appBar: AppBar(
@@ -294,229 +495,40 @@ class _AddItemScreenState extends State<AddItemScreen> {
         actions: [
           if (_sessionAddedCount > 0)
             Padding(
-              padding: const EdgeInsets.only(right: 12),
+              padding: const EdgeInsets.only(right: 14),
               child: Center(child: Chip(label: Text('$_sessionAddedCount added'))),
             ),
         ],
       ),
-      body: Listener(
-        onPointerDown: (_) {
-          // Keep scanner focus ready when tapping outside text fields.
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth >= 860) {
+            return SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 1080),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(flex: 3, child: controlsCard),
+                      const SizedBox(width: 18),
+                      SizedBox(width: 310, child: previewCard),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              controlsCard,
+              const SizedBox(height: 14),
+              previewCard,
+            ],
+          );
         },
-        child: ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            Card(
-              elevation: 0,
-              color: cs.surfaceContainerLow,
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  children: [
-                    Row(
-                      children: [
-                        SegmentedButton<String>(
-                          segments: const [
-                            ButtonSegment(value: 'book', label: Text('Book'), icon: Icon(Icons.menu_book_rounded)),
-                            ButtonSegment(value: 'record', label: Text('Record'), icon: Icon(Icons.album_rounded)),
-                          ],
-                          selected: {_mediaType},
-                          onSelectionChanged: (s) {
-                            setState(() => _mediaType = s.first);
-                            _focusScanner();
-                          },
-                        ),
-                        const Spacer(),
-                        IconButton(
-                          tooltip: 'Refocus ISBN listener',
-                          icon: const Icon(Icons.hearing_rounded),
-                          onPressed: _focusScanner,
-                        ),
-                      ],
-                    ),
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Auto-add when cover & metadata match'),
-                      subtitle: const Text('Saves immediately and clears for the next ISBN'),
-                      value: _autoAddWhenComplete,
-                      onChanged: (v) => setState(() => _autoAddWhenComplete = v),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Card(
-              elevation: 0,
-              color: cs.surfaceContainerLow,
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    TextField(
-                      controller: _barcodeCtrl,
-                      focusNode: _barcodeFocus,
-                      autofocus: true,
-                      autocorrect: false,
-                      enableSuggestions: false,
-                      autofillHints: const [],
-                      keyboardType: TextInputType.text,
-                      textInputAction: TextInputAction.search,
-                      onSubmitted: onBarcodeScanned,
-                      decoration: InputDecoration(
-                        labelText: _mediaType == 'book' ? 'ISBN Listener (always ready)' : 'UPC Listener (always ready)',
-                        hintText: 'Scan barcode or press Enter',
-                        prefixIcon: const Icon(Icons.qr_code_scanner_rounded),
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                        suffixIcon: _isLookingUp
-                            ? const Padding(
-                                padding: EdgeInsets.all(12),
-                                child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
-                              )
-                            : IconButton(
-                                tooltip: 'Lookup ISBN',
-                                icon: const Icon(Icons.search_rounded),
-                                onPressed: () => onBarcodeScanned(_barcodeCtrl.text),
-                              ),
-                      ),
-                    ),
-                    if (_statusMessage != null) ...[
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Icon(
-                            _coverFound == true ? Icons.verified_rounded : Icons.info_outline_rounded,
-                            size: 18,
-                            color: _coverFound == true ? Colors.green.shade700 : cs.primary,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(child: Text(_statusMessage!)),
-                        ],
-                      ),
-                    ],
-                    if (_promptForCover) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: cs.secondaryContainer,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(Icons.add_photo_alternate_rounded, color: cs.onSecondaryContainer),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                'No cover found. Add a cover photo to finish.',
-                                style: TextStyle(color: cs.onSecondaryContainer),
-                              ),
-                            ),
-                            FilledButton.tonal(
-                              onPressed: _pickCoverAndMaybeAutoAdd,
-                              child: const Text('Add Cover'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                    if (_customCoverBytes != null || _previewCoverUrl != null) ...[
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(10),
-                            child: _customCoverBytes != null
-                                ? Image.memory(_customCoverBytes!, width: 64, height: 92, fit: BoxFit.cover)
-                                : Image.network(_previewCoverUrl!, width: 64, height: 92, fit: BoxFit.cover),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Text(
-                              _customCoverBytes != null ? 'Custom cover attached' : 'Cover found',
-                            ),
-                          ),
-                          TextButton(
-                            onPressed: _pickCoverAndMaybeAutoAdd,
-                            child: const Text('Replace'),
-                          ),
-                        ],
-                      ),
-                    ],
-                    const SizedBox(height: 14),
-                    TextField(
-                      controller: _titleCtrl,
-                      decoration: InputDecoration(
-                        labelText: 'Title',
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: _creatorCtrl,
-                      decoration: InputDecoration(
-                        labelText: _mediaType == 'book' ? 'Author' : 'Artist',
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          flex: 2,
-                          child: TextField(
-                            controller: _publisherCtrl,
-                            decoration: InputDecoration(
-                              labelText: _mediaType == 'book' ? 'Publisher' : 'Label',
-                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: TextField(
-                            controller: _yearCtrl,
-                            keyboardType: TextInputType.number,
-                            decoration: InputDecoration(
-                              labelText: 'Year',
-                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: _notesCtrl,
-                      decoration: InputDecoration(
-                        labelText: 'Format / Notes',
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: FilledButton.icon(
-                            onPressed: _isSaving ? null : () => _saveItem(autoAdded: false),
-                            icon: const Icon(Icons.check_circle_outline_rounded),
-                            label: Text(_isSaving ? 'Saving…' : 'Save & Listen Next'),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        OutlinedButton(
-                          onPressed: _isSaving ? null : () => _resetForNext(keepMode: true, keepAutoAdd: true),
-                          child: const Text('Clear'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
       ),
     );
   }

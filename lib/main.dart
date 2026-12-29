@@ -1,47 +1,115 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'dart:async';
-import 'dart:typed_data';
-import 'dart:html' as html;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_appauth/flutter_appauth.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
-import 'package:image_picker/image_picker.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:uuid/uuid.dart';
+import 'add_screen.dart';
 import 'config.dart';
 import 'db.dart';
 import 'models.dart';
-import 'add_screen.dart';
 import 'sync_service.dart';
 import 'web_auth_stub.dart' if (dart.library.html) 'web_auth_web.dart' as web_auth;
+import 'cover_picker_stub.dart'
+    if (dart.library.io) 'cover_picker_io.dart'
+    if (dart.library.html) 'cover_picker_web.dart' as cover_picker;
+import 'camera_scanner_stub.dart'
+    if (dart.library.io) 'camera_scanner_io.dart' as camera_scanner;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const MyBooksApp());
 }
 
+enum _SortMode { recent, title, creator, year }
+
 class MyBooksApp extends StatelessWidget {
   const MyBooksApp({super.key});
+
+  static const _terracotta = Color(0xFF9A4A24);
+  static const _warmDarkAccent = Color(0xFFE09A6C);
+
+  ThemeData _buildTheme(Brightness brightness) {
+    final isDark = brightness == Brightness.dark;
+    final baseScheme = ColorScheme.fromSeed(
+      seedColor: isDark ? _warmDarkAccent : _terracotta,
+      brightness: brightness,
+    );
+    final scheme = isDark
+        ? baseScheme.copyWith(
+            surface: const Color(0xFF171412),
+            surfaceContainerLowest: const Color(0xFF120F0D),
+            surfaceContainerLow: const Color(0xFF1F1A17),
+            surfaceContainer: const Color(0xFF26201C),
+            surfaceContainerHigh: const Color(0xFF2F2823),
+            outlineVariant: const Color(0xFF433932),
+          )
+        : baseScheme.copyWith(
+            primary: _terracotta,
+            surface: const Color(0xFFFAF6F0),
+            surfaceContainerLowest: const Color(0xFFFFFFFF),
+            surfaceContainerLow: const Color(0xFFF3ECE2),
+            surfaceContainer: const Color(0xFFECE3D5),
+            surfaceContainerHigh: const Color(0xFFE4D8C7),
+            outlineVariant: const Color(0xFFD8CCB9),
+          );
+
+    return ThemeData(
+      useMaterial3: true,
+      colorScheme: scheme,
+      scaffoldBackgroundColor: scheme.surface,
+      appBarTheme: AppBarTheme(
+        elevation: 0,
+        scrolledUnderElevation: 1,
+        backgroundColor: scheme.surface,
+        surfaceTintColor: Colors.transparent,
+        titleTextStyle: TextStyle(
+          color: scheme.onSurface,
+          fontSize: 20,
+          fontWeight: FontWeight.w700,
+          letterSpacing: -0.3,
+        ),
+      ),
+      cardTheme: CardThemeData(
+        elevation: 0,
+        color: scheme.surfaceContainerLow,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.7)),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: scheme.surfaceContainerLowest,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        elevation: 0,
+        height: 68,
+        backgroundColor: scheme.surfaceContainerLow,
+        indicatorColor: scheme.primaryContainer,
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: AppConfig.appName,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF3949AB), brightness: Brightness.light),
-        useMaterial3: true,
-        cardTheme: CardThemeData(
-          elevation: 0,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        ),
-      ),
-      darkTheme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF7986CB), brightness: Brightness.dark),
-        useMaterial3: true,
-      ),
+      debugShowCheckedModeBanner: false,
+      theme: _buildTheme(Brightness.light),
+      darkTheme: _buildTheme(Brightness.dark),
+      themeMode: ThemeMode.system,
       home: const LibraryHomePage(),
     );
   }
@@ -58,13 +126,14 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
   final _storage = const FlutterSecureStorage();
   final _appAuth = const FlutterAppAuth();
   final _searchCtrl = TextEditingController();
-  final _usbScannerCtrl = TextEditingController();
-  final _usbFocus = FocusNode();
+  final _searchFocus = FocusNode();
 
   String? _accessToken;
   List<CollectionItem> _items = [];
   bool _syncing = false;
   int _navIndex = 0;
+  bool _gridView = true;
+  _SortMode _sortMode = _SortMode.recent;
   late final SyncService _syncService;
 
   bool get _isMobile => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
@@ -76,12 +145,22 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
     _init();
   }
 
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    _searchFocus.dispose();
+    super.dispose();
+  }
+
   void _showMsg(String msg, {bool isError = false}) {
     if (!mounted) return;
+    final cs = Theme.of(context).colorScheme;
+    ScaffoldMessenger.of(context).clearSnackBars();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
+        behavior: SnackBarBehavior.floating,
         content: Text(msg),
-        backgroundColor: isError ? Colors.red.shade700 : Colors.green.shade700,
+        backgroundColor: isError ? cs.error : cs.inverseSurface,
         duration: Duration(seconds: isError ? 4 : 2),
       ),
     );
@@ -142,8 +221,6 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
       web_auth.clearWebToken();
     } else {
       await _storage.delete(key: 'access_token');
-                    await _storage.delete(key: 'refresh_token');
-                    await _storage.delete(key: 'expires_at');
       await _storage.delete(key: 'refresh_token');
       await _storage.delete(key: 'expires_at');
     }
@@ -256,7 +333,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
         await _syncService.syncNow();
       }
       await _reloadLocal();
-      _showMsg('Synced with server');
+      _showMsg('Library synced');
     } catch (e) {
       _showMsg('Sync failed: $e', isError: true);
     } finally {
@@ -264,65 +341,17 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
     }
   }
 
-  CollectionItem? _findDuplicate(String? barcode, String title, String mediaType) {
-    final cleanCode = barcode?.trim();
-    for (final item in _items) {
-      if (cleanCode != null && cleanCode.isNotEmpty && item.barcode?.trim() == cleanCode) {
-        return item;
-      }
-      if (cleanCode == null || cleanCode.isEmpty) {
-        if (item.mediaType == mediaType &&
-            item.title.trim().toLowerCase() == title.trim().toLowerCase()) {
-          return item;
-        }
-      }
-    }
-    return null;
-  }
-
-  Future<void> _handleBarcode(String code, {String? mediaHint}) async {
-    final cleaned = code.trim();
-    if (cleaned.isEmpty) return;
-
-    final existing = _findDuplicate(cleaned, '', '');
-    if (existing != null) {
-      _showMsg('Already in your library: "${existing.title}"', isError: true);
-      await _openDetails(existing);
-      return;
-    }
-
-    Map<String, dynamic>? meta;
-    try {
-      final res = await _syncService.lookupBarcode(cleaned, mediaHint: mediaHint);
-      if (res is Map<String, dynamic>) meta = res;
-    } catch (e) {
-      _showMsg('Lookup failed: $e', isError: true);
-      meta = null;
-    }
-
-    if (!mounted) return;
-    await _openEditor(
-      initialBarcode: cleaned,
-      initialMediaType: meta?['media_type'] as String? ??
-          (cleaned.startsWith('978') || cleaned.startsWith('979') ? 'book' : 'record'),
-      initialTitle: meta?['title'] as String? ?? '',
-      initialCreator: meta?['creator'] as String? ?? '',
-      initialPublisher: meta?['publisher_or_label'] as String? ?? '',
-      initialYear: meta?['release_year'] as int?,
-      notFound: meta == null,
-    );
-  }
-
   Future<void> _deleteItem(CollectionItem item) async {
+    final cs = Theme.of(context).colorScheme;
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Delete Item?'),
-        content: Text('Remove "${item.title}" from your library?'),
+        title: const Text('Remove from shelf?'),
+        content: Text('Delete "${item.title}" from your library?'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            style: FilledButton.styleFrom(backgroundColor: cs.error),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Delete'),
           ),
@@ -337,96 +366,104 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
         _showMsg(err, isError: true);
         return;
       }
-      await LocalDb.deleteItem(item.id);
+      if (!kIsWeb) {
+        await LocalDb.deleteItem(item.id);
+      }
       await _reloadLocal();
-      _showMsg('Deleted "${item.title}"');
+      _showMsg('Removed "${item.title}"');
     } catch (e) {
       _showMsg('Delete failed: $e', isError: true);
     }
   }
 
   Future<void> _openDetails(CollectionItem item) async {
+    final cs = Theme.of(context).colorScheme;
     final coverUrl = _coverUrlFor(item);
     await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      backgroundColor: cs.surfaceContainerLow,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
       builder: (ctx) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
+        padding: const EdgeInsets.fromLTRB(24, 20, 24, 32),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 18),
+                decoration: BoxDecoration(
+                  color: cs.outlineVariant,
+                  borderRadius: BorderRadius.circular(99),
+                ),
+              ),
+            ),
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (coverUrl != null)
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: Image.network(
-                      coverUrl,
-                      width: 96,
-                      height: 140,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => Container(
-                        width: 96,
-                        height: 140,
-                        color: Colors.grey.shade200,
-                        child: Icon(
-                          item.mediaType == 'book' ? Icons.menu_book : Icons.album,
-                          size: 40,
-                        ),
-                      ),
-                    ),
-                  )
-                else
-                  Container(
-                    width: 96,
-                    height: 140,
-                    decoration: BoxDecoration(
-                      color: Colors.grey.shade200,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Icon(
-                      item.mediaType == 'book' ? Icons.menu_book : Icons.album,
-                      size: 40,
-                    ),
-                  ),
-                const SizedBox(width: 16),
+                _CoverArtwork(
+                  url: coverUrl,
+                  mediaType: item.mediaType,
+                  width: 96,
+                  height: item.mediaType == 'record' ? 96 : 142,
+                ),
+                const SizedBox(width: 18),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(item.title, style: Theme.of(ctx).textTheme.titleLarge),
-                      const SizedBox(height: 6),
-                      if (item.creator != null)
-                        Text('By ${item.creator!}', style: Theme.of(ctx).textTheme.bodyLarge),
-                      const SizedBox(height: 8),
-                      Chip(
-                        label: Text(item.mediaType == 'book' ? 'Book' : 'Vinyl Record'),
-                        visualDensity: VisualDensity.compact,
+                      Text(
+                        item.title,
+                        style: Theme.of(ctx).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                      if (item.creator != null) ...[
+                        const SizedBox(height: 6),
+                        Text(item.creator!, style: Theme.of(ctx).textTheme.bodyLarge),
+                      ],
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          Chip(
+                            label: Text(item.mediaType == 'book' ? 'Book' : 'Vinyl Record'),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          if (item.dirty)
+                            Chip(
+                              label: const Text('Pending sync'),
+                              backgroundColor: cs.tertiaryContainer,
+                              visualDensity: VisualDensity.compact,
+                            ),
+                        ],
                       ),
                     ],
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 18),
             if (item.publisherOrLabel != null)
-              Text('${item.mediaType == 'book' ? 'Publisher' : 'Label'}: ${item.publisherOrLabel}'),
-            if (item.releaseYear != null) Text('Year: ${item.releaseYear}'),
-            if (item.barcode != null) Text('Barcode / ISBN: ${item.barcode}'),
-            if (item.formatNotes != null) Text('Notes: ${item.formatNotes}'),
-            const SizedBox(height: 20),
+              _MetaRow(label: item.mediaType == 'book' ? 'Publisher' : 'Label', value: item.publisherOrLabel!),
+            if (item.releaseYear != null) _MetaRow(label: 'Year', value: '${item.releaseYear}'),
+            if (item.barcode != null) _MetaRow(label: 'ISBN / UPC', value: item.barcode!),
+            if (item.formatNotes != null) _MetaRow(label: 'Notes', value: item.formatNotes!),
+            const SizedBox(height: 22),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
                 TextButton.icon(
-                  style: TextButton.styleFrom(foregroundColor: Colors.red),
+                  style: TextButton.styleFrom(foregroundColor: cs.error),
                   onPressed: () async {
                     Navigator.pop(ctx);
                     await _deleteItem(item);
                   },
-                  icon: const Icon(Icons.delete_outline),
+                  icon: const Icon(Icons.delete_outline_rounded),
                   label: const Text('Delete'),
                 ),
                 const SizedBox(width: 8),
@@ -442,80 +479,197 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
     );
   }
 
-  Future<void> _openCameraScanner() async {
-    if (!_isMobile) {
-      _showMsg('Use the barcode field on desktop/web, or scan on iOS/Android.');
-      return;
+  List<CollectionItem> _sorted(List<CollectionItem> source) {
+    final copy = List<CollectionItem>.from(source);
+    switch (_sortMode) {
+      case _SortMode.recent:
+        return copy;
+      case _SortMode.title:
+        copy.sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
+        return copy;
+      case _SortMode.creator:
+        copy.sort((a, b) => (a.creator ?? '').toLowerCase().compareTo((b.creator ?? '').toLowerCase()));
+        return copy;
+      case _SortMode.year:
+        copy.sort((a, b) => (b.releaseYear ?? 0).compareTo(a.releaseYear ?? 0));
+        return copy;
     }
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => Scaffold(
-          appBar: AppBar(title: const Text('Scan Barcode')),
-          body: MobileScanner(
-            onDetect: (capture) {
-              final raw = capture.barcodes.firstOrNull?.rawValue;
-              if (raw != null && raw.isNotEmpty) {
-                Navigator.of(context).pop();
-                _handleBarcode(raw);
-              }
-            },
+  }
+
+  Widget _buildCatalog(List<CollectionItem> rawList, {required bool isRecords}) {
+    final cs = Theme.of(context).colorScheme;
+    final list = _sorted(rawList);
+    if (list.isEmpty) {
+      return Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 380),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(28),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    isRecords ? Icons.album_outlined : Icons.auto_stories_outlined,
+                    size: 40,
+                    color: cs.primary,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    isRecords ? 'No records on this shelf yet' : 'No books on this shelf yet',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    isRecords
+                        ? 'Tap Scan / Add to log a UPC or attach a sleeve photo.'
+                        : 'Tap Scan / Add to scan an ISBN or attach a cover.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
-      ),
-    );
-  }
-
-  Future<void> _openEditor({
-    String? initialBarcode,
-    String initialMediaType = 'book',
-    String initialTitle = '',
-    String initialCreator = '',
-    String initialPublisher = '',
-    int? initialYear,
-    bool notFound = false,
-  }) async {
-    if (!mounted) return;
-    _showMsg(
-      notFound
-          ? 'No metadata found for ${initialBarcode ?? 'item'}. Use Scan / Add to enter details.'
-          : 'Use Scan / Add to edit or add items.',
-    );
-  }
-
-  Widget _buildList(List<CollectionItem> list, String emptyText) {
-    if (list.isEmpty) {
-      return Center(child: Text(emptyText));
+      );
     }
-    return ListView.builder(
-      itemCount: list.length,
-      itemBuilder: (_, i) {
-        final item = list[i];
-        final coverUrl = _coverUrlFor(item);
-        return ListTile(
-          onTap: () => _openDetails(item),
-          leading: coverUrl != null
-              ? ClipRRect(
-                  borderRadius: BorderRadius.circular(4),
-                  child: Image.network(
-                    coverUrl,
-                    width: 40,
-                    height: 56,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => const Icon(Icons.menu_book),
+
+    if (!_gridView) {
+      return ListView.separated(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
+        itemCount: list.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 8),
+        itemBuilder: (_, i) {
+          final item = list[i];
+          final coverUrl = _coverUrlFor(item);
+          return Card(
+            child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              onTap: () => _openDetails(item),
+              leading: _CoverArtwork(
+                url: coverUrl,
+                mediaType: item.mediaType,
+                width: 44,
+                height: isRecords ? 44 : 64,
+              ),
+              title: Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: Text(
+                [
+                  if (item.creator != null) item.creator!,
+                  if (item.releaseYear != null) '${item.releaseYear}',
+                  if (item.barcode != null) item.barcode!,
+                ].join(' · '),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (item.dirty)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Icon(Icons.cloud_upload_outlined, size: 18, color: cs.tertiary),
+                    ),
+                  IconButton(
+                    icon: const Icon(Icons.delete_outline_rounded),
+                    tooltip: 'Delete',
+                    onPressed: () => _deleteItem(item),
                   ),
-                )
-              : Icon(item.mediaType == 'book' ? Icons.menu_book : Icons.album),
-          title: Text(item.title),
-          subtitle: Text([
-            if (item.creator != null) item.creator!,
-            if (item.barcode != null) item.barcode!,
-            if (item.dirty) 'Pending sync',
-          ].join(' • ')),
-          trailing: IconButton(
-            icon: const Icon(Icons.delete_outline),
-            tooltip: 'Delete',
-            onPressed: () => _deleteItem(item),
+                ],
+              ),
+            ),
+          );
+        },
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        final cols = width >= 1100 ? 6 : width >= 820 ? 4 : width >= 540 ? 3 : 2;
+        final aspect = isRecords ? 0.84 : 0.63;
+
+        return GridView.builder(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: cols,
+            crossAxisSpacing: 14,
+            mainAxisSpacing: 14,
+            childAspectRatio: aspect,
           ),
+          itemCount: list.length,
+          itemBuilder: (_, i) {
+            final item = list[i];
+            final coverUrl = _coverUrlFor(item);
+            return Card(
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => _openDetails(item),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          _CoverArtwork(
+                            url: coverUrl,
+                            mediaType: item.mediaType,
+                            radius: 0,
+                          ),
+                          if (item.dirty)
+                            Positioned(
+                              top: 8,
+                              right: 8,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: cs.tertiaryContainer,
+                                  borderRadius: BorderRadius.circular(99),
+                                ),
+                                child: Text(
+                                  'Pending',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onTertiaryContainer,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(11, 10, 11, 11),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            [
+                              if (item.creator != null) item.creator!,
+                              if (item.releaseYear != null) '${item.releaseYear}',
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
         );
       },
     );
@@ -529,7 +683,8 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
   }) async {
     String? coverWarning;
     try {
-      await _syncService.pushSingleItem(item);
+      final pushErr = await _syncService.pushSingleItem(item);
+      if (pushErr != null) throw Exception(pushErr);
     } catch (e) {
       if (!mounted) return;
       _showMsg('Sync failed for ${item.title}: $e', isError: true);
@@ -540,7 +695,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
       try {
         await _syncService.uploadCover(item.id, coverBytes, coverFilename ?? 'cover.jpg');
       } catch (e) {
-        coverWarning = 'Cover upload failed: $e';
+        coverWarning = 'cover failed: $e';
       }
     }
 
@@ -550,6 +705,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
     ScaffoldMessenger.of(context).clearSnackBars();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
+        behavior: SnackBarBehavior.floating,
         content: Text(coverWarning == null ? label : '$label ($coverWarning)'),
         action: SnackBarAction(
           label: 'Undo',
@@ -565,33 +721,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
   }
 
   Future<({Uint8List bytes, String filename})?> _pickCoverFile() async {
-    if (!kIsWeb) {
-      _showMsg('Cover picker on native builds requires image_picker.', isError: true);
-      return null;
-    }
-    final completer = Completer<({Uint8List bytes, String filename})?>();
-    final input = html.FileUploadInputElement()..accept = 'image/*';
-    input.onChange.listen((_) {
-      final file = input.files?.isNotEmpty == true ? input.files!.first : null;
-      if (file == null) {
-        if (!completer.isCompleted) completer.complete(null);
-        return;
-      }
-      final reader = html.FileReader();
-      reader.onLoadEnd.listen((_) {
-        final result = reader.result;
-        if (result is ByteBuffer) {
-          completer.complete((bytes: Uint8List.view(result), filename: file.name));
-        } else if (result is Uint8List) {
-          completer.complete((bytes: result, filename: file.name));
-        } else {
-          completer.complete(null);
-        }
-      });
-      reader.readAsArrayBuffer(file);
-    });
-    input.click();
-    return completer.future;
+    return cover_picker.pickCoverFilePlatform();
   }
 
   Future<void> _openAddScreen() async {
@@ -604,6 +734,9 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
           isAuthenticated: _accessToken != null || AppConfig.devNoAuth,
           onSaveItem: _handleSaveFromAddScreen,
           onPickCover: _pickCoverFile,
+          onScanCamera: (!kIsWeb && _isMobile)
+              ? () => camera_scanner.openCameraBarcodeScanner(context)
+              : null,
           onNotify: (msg, {bool isError = false}) => _showMsg(msg, isError: isError),
         ),
       ),
@@ -613,94 +746,338 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final books = _items.where((i) => i.mediaType == 'book').toList();
     final records = _items.where((i) => i.mediaType == 'record').toList();
+    final pendingCount = _items.where((i) => i.dirty).length;
+    final needsAuth = kIsWeb && _accessToken == null && !AppConfig.devNoAuth;
 
-    return DefaultTabController(
-      length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('MyBooks v0.3.0'),
-          bottom: TabBar(
-            tabs: [
-              Tab(icon: const Icon(Icons.menu_book), text: 'Books (${books.length})'),
-              Tab(icon: const Icon(Icons.album), text: 'Records (${records.length})'),
-            ],
-          ),
-          actions: [
-            IconButton(
-              icon: _syncing
-                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.sync),
-              onPressed: (_accessToken == null && !AppConfig.devNoAuth) ? _signIn : _runSync,
-              tooltip: 'Sync now',
-            ),
-            PopupMenuButton<String>(
-              onSelected: (v) async {
-                if (v == 'auth') await _signIn();
-                if (v == 'signout') {
-                  _accessToken = null;
-                  if (kIsWeb) {
-                    web_auth.clearWebToken();
-                  } else {
-                    await _storage.delete(key: 'access_token');
-                    await _storage.delete(key: 'refresh_token');
-                    await _storage.delete(key: 'expires_at');
-                  }
-                  setState(() => _items = []);
-                  _showMsg('Signed out');
-                }
-                if (v == 'privacy') await launchUrl(Uri.parse(AppConfig.privacyUrl));
-                if (v == 'terms') await launchUrl(Uri.parse(AppConfig.termsUrl));
-              },
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  value: 'auth',
-                  child: Text(_accessToken == null ? 'Sign in (Authentik)' : 'Signed in (Re-auth)'),
+    final isWide = MediaQuery.sizeOf(context).width >= 760;
+    final isMac = !kIsWeb && Platform.isMacOS;
+    final bodyContent = needsAuth
+        ? Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 400),
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(28),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.lock_open_rounded, size: 36, color: cs.primary),
+                      const SizedBox(height: 12),
+                      Text(
+                        'Sign in to open your shelf',
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Authenticate with Authentik to sync books, vinyl records, and covers.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: cs.onSurfaceVariant),
+                      ),
+                      const SizedBox(height: 18),
+                      FilledButton.icon(
+                        onPressed: _signIn,
+                        icon: const Icon(Icons.login_rounded),
+                        label: const Text('Sign in with Authentik'),
+                      ),
+                    ],
+                  ),
                 ),
-                if (_accessToken != null) const PopupMenuItem(value: 'signout', child: Text('Sign out')),
-                const PopupMenuItem(value: 'privacy', child: Text('Privacy Policy')),
-                const PopupMenuItem(value: 'terms', child: Text('Terms of Service')),
-              ],
+              ),
+            ),
+          )
+        : Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _searchCtrl,
+                        focusNode: _searchFocus,
+                        onChanged: (_) => _reloadLocal(),
+                        decoration: InputDecoration(
+                          hintText: 'Search title, author, artist, or ISBN…',
+                          prefixIcon: const Icon(Icons.search_rounded),
+                          isDense: true,
+                          suffixIcon: _searchCtrl.text.isEmpty
+                              ? null
+                              : IconButton(
+                                  icon: const Icon(Icons.close_rounded),
+                                  onPressed: () {
+                                    _searchCtrl.clear();
+                                    _reloadLocal();
+                                  },
+                                ),
+                        ),
+                      ),
+                    ),
+                    if (pendingCount > 0) ...[
+                      const SizedBox(width: 10),
+                      Chip(
+                        avatar: Icon(Icons.cloud_upload_outlined, size: 16, color: cs.onTertiaryContainer),
+                        backgroundColor: cs.tertiaryContainer,
+                        label: Text('$pendingCount pending'),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              Expanded(
+                child: IndexedStack(
+                  index: _navIndex.clamp(0, 1),
+                  children: [
+                    _buildCatalog(books, isRecords: false),
+                    _buildCatalog(records, isRecords: true),
+                  ],
+                ),
+              ),
+            ],
+          );
+
+    final scaffold = Scaffold(
+      appBar: AppBar(
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.auto_stories_rounded, color: cs.primary),
+            const SizedBox(width: 10),
+            const Text('MyBooks'),
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerHigh,
+                borderRadius: BorderRadius.circular(99),
+              ),
+              child: Text(
+                'v0.4',
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant),
+              ),
             ),
           ],
         ),
-      body: (kIsWeb && _accessToken == null && !AppConfig.devNoAuth)
-          ? Center(
-              child: FilledButton.icon(
-                onPressed: _signIn,
-                icon: const Icon(Icons.login),
-                label: const Text('Sign in with Authentik'),
-              ),
-            )
-          : IndexedStack(
-              index: _navIndex.clamp(0, 1),
-              children: [
-                _buildList(books, 'No books yet. Scan or enter an ISBN.'),
-                _buildList(records, 'No vinyl records yet. Scan or enter a UPC.'),
-              ],
-            ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _openAddScreen,
-        icon: const Icon(Icons.qr_code_scanner_rounded),
-        label: const Text('Scan / Add'),
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _navIndex.clamp(0, 1),
-        onDestinationSelected: (i) => setState(() => _navIndex = i),
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.menu_book_outlined),
-            selectedIcon: Icon(Icons.menu_book_rounded),
-            label: 'Books',
+        actions: [
+          IconButton(
+            tooltip: _gridView ? 'Switch to list view' : 'Switch to cover grid',
+            icon: Icon(_gridView ? Icons.view_list_rounded : Icons.grid_view_rounded),
+            onPressed: () => setState(() => _gridView = !_gridView),
           ),
-          NavigationDestination(
-            icon: Icon(Icons.album_outlined),
-            selectedIcon: Icon(Icons.album_rounded),
-            label: 'Records',
+          PopupMenuButton<_SortMode>(
+            tooltip: 'Sort shelf',
+            icon: const Icon(Icons.sort_rounded),
+            initialValue: _sortMode,
+            onSelected: (mode) => setState(() => _sortMode = mode),
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: _SortMode.recent, child: Text('Recently added')),
+              PopupMenuItem(value: _SortMode.title, child: Text('Title (A–Z)')),
+              PopupMenuItem(value: _SortMode.creator, child: Text('Author / Artist')),
+              PopupMenuItem(value: _SortMode.year, child: Text('Year (newest)')),
+            ],
+          ),
+          IconButton(
+            tooltip: 'Sync now',
+            icon: _syncing
+                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.sync_rounded),
+            onPressed: needsAuth ? _signIn : _runSync,
+          ),
+          PopupMenuButton<String>(
+            onSelected: (v) async {
+              if (v == 'auth') await _signIn();
+              if (v == 'signout') {
+                _accessToken = null;
+                if (kIsWeb) {
+                  web_auth.clearWebToken();
+                } else {
+                  await _storage.delete(key: 'access_token');
+                  await _storage.delete(key: 'refresh_token');
+                  await _storage.delete(key: 'expires_at');
+                }
+                setState(() => _items = []);
+                _showMsg('Signed out');
+              }
+              if (v == 'privacy') await launchUrl(Uri.parse(AppConfig.privacyUrl));
+              if (v == 'terms') await launchUrl(Uri.parse(AppConfig.termsUrl));
+            },
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'auth',
+                child: Text(_accessToken == null ? 'Sign in (Authentik)' : 'Signed in (Re-auth)'),
+              ),
+              if (_accessToken != null) const PopupMenuItem(value: 'signout', child: Text('Sign out')),
+              const PopupMenuItem(value: 'privacy', child: Text('Privacy Policy')),
+              const PopupMenuItem(value: 'terms', child: Text('Terms of Service')),
+            ],
           ),
         ],
       ),
+      body: isWide
+          ? Row(
+              children: [
+                NavigationRail(
+                  selectedIndex: _navIndex.clamp(0, 1),
+                  onDestinationSelected: (i) => setState(() => _navIndex = i),
+                  labelType: NavigationRailLabelType.all,
+                  backgroundColor: cs.surfaceContainerLow,
+                  destinations: [
+                    NavigationRailDestination(
+                      icon: const Icon(Icons.menu_book_outlined),
+                      selectedIcon: const Icon(Icons.menu_book_rounded),
+                      label: Text('Books (${books.length})'),
+                    ),
+                    NavigationRailDestination(
+                      icon: const Icon(Icons.album_outlined),
+                      selectedIcon: const Icon(Icons.album_rounded),
+                      label: Text('Records (${records.length})'),
+                    ),
+                  ],
+                ),
+                VerticalDivider(width: 1, color: cs.outlineVariant),
+                Expanded(child: bodyContent),
+              ],
+            )
+          : bodyContent,
+      floatingActionButton: needsAuth
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: _openAddScreen,
+              icon: const Icon(Icons.qr_code_scanner_rounded),
+              label: const Text('Scan / Add'),
+            ),
+      bottomNavigationBar: isWide
+          ? null
+          : NavigationBar(
+              selectedIndex: _navIndex.clamp(0, 1),
+              onDestinationSelected: (i) => setState(() => _navIndex = i),
+              destinations: [
+                NavigationDestination(
+                  icon: const Icon(Icons.menu_book_outlined),
+                  selectedIcon: const Icon(Icons.menu_book_rounded),
+                  label: 'Books (${books.length})',
+                ),
+                NavigationDestination(
+                  icon: const Icon(Icons.album_outlined),
+                  selectedIcon: const Icon(Icons.album_rounded),
+                  label: 'Records (${records.length})',
+                ),
+              ],
+            ),
+    );
+
+    if (!isMac) return scaffold;
+
+    return Shortcuts(
+      shortcuts: <ShortcutActivator, Intent>{
+        const SingleActivator(LogicalKeyboardKey.keyF, meta: true): VoidCallbackIntent(() {}),
+        const SingleActivator(LogicalKeyboardKey.keyN, meta: true): VoidCallbackIntent(() {}),
+        const SingleActivator(LogicalKeyboardKey.keyR, meta: true): VoidCallbackIntent(() {}),
+      },
+      child: Actions(
+        actions: <Type, Action<Intent>>{
+          VoidCallbackIntent: CallbackAction<VoidCallbackIntent>(
+            onInvoke: (intent) => null,
+          ),
+        },
+        child: Focus(
+          autofocus: true,
+          onKeyEvent: (node, event) {
+            if (event is! KeyDownEvent) return KeyEventResult.ignored;
+            if (HardwareKeyboard.instance.isMetaPressed) {
+              if (event.logicalKey == LogicalKeyboardKey.keyF) {
+                _searchFocus.requestFocus();
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.keyN && !needsAuth) {
+                _openAddScreen();
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.keyR && !needsAuth) {
+                _runSync();
+                return KeyEventResult.handled;
+              }
+            }
+            return KeyEventResult.ignored;
+          },
+          child: scaffold,
+        ),
+      ),
+    );
+  }
+}
+
+class _CoverArtwork extends StatelessWidget {
+  final String? url;
+  final String mediaType;
+  final double? width;
+  final double? height;
+  final double radius;
+
+  const _CoverArtwork({
+    required this.url,
+    required this.mediaType,
+    this.width,
+    this.height,
+    this.radius = 10,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final fallback = Container(
+      width: width,
+      height: height,
+      color: cs.surfaceContainerHigh,
+      alignment: Alignment.center,
+      child: Icon(
+        mediaType == 'book' ? Icons.menu_book_rounded : Icons.album_rounded,
+        size: 32,
+        color: cs.onSurfaceVariant,
+      ),
+    );
+
+    Widget child = fallback;
+    if (url != null && url!.isNotEmpty) {
+      child = Image.network(
+        url!,
+        width: width,
+        height: height,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => fallback,
+      );
+    }
+
+    if (radius <= 0) return child;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(radius),
+      child: child,
+    );
+  }
+}
+
+class _MetaRow extends StatelessWidget {
+  final String label;
+  final String value;
+
+  const _MetaRow({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 96,
+            child: Text(label, style: TextStyle(color: cs.onSurfaceVariant, fontWeight: FontWeight.w500)),
+          ),
+          Expanded(child: Text(value)),
+        ],
       ),
     );
   }
